@@ -2,6 +2,7 @@
 """
 Telegram-like Messenger Backend
 Full-featured messaging application with Flask backend
+Optimized for serverless deployment (Vercel/AWS Lambda)
 """
 
 import os
@@ -16,6 +17,7 @@ from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from threading import Lock
+from queue import Queue, Empty
 
 from flask import (
     Flask, request, jsonify, send_from_directory, 
@@ -31,8 +33,10 @@ import bcrypt
 class Config:
     """Application configuration"""
     SECRET_KEY = os.environ.get('SECRET_KEY', 'dev-secret-key-change-in-production')
-    DATABASE = 'data/messenger.db'
-    UPLOAD_FOLDER = 'data/uploads'
+    # Use /tmp for serverless environments (Vercel, AWS Lambda)
+    BASE_DIR = '/tmp' if os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME') else 'data'
+    DATABASE = os.path.join(BASE_DIR, 'messenger.db')
+    UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads')
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB max file size
     ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'mp4', 'webm', 
                          'mp3', 'wav', 'ogg', 'pdf', 'doc', 'docx', 'txt', 'zip'}
@@ -45,16 +49,24 @@ app = Flask(__name__)
 app.config.from_object(Config)
 CORS(app, supports_credentials=True)
 
-# Ensure directories exist
-os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
-os.makedirs('data', exist_ok=True)
+# Ensure directories exist - use /tmp for serverless
+try:
+    os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
+    os.makedirs(os.path.dirname(Config.DATABASE), exist_ok=True)
+except OSError as e:
+    # Fallback to /tmp if data directory is read-only
+    if e.errno == 30:  # Read-only file system
+        Config.BASE_DIR = '/tmp'
+        Config.DATABASE = os.path.join(Config.BASE_DIR, 'messenger.db')
+        Config.UPLOAD_FOLDER = os.path.join(Config.BASE_DIR, 'uploads')
+        os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
+        os.makedirs(os.path.dirname(Config.DATABASE), exist_ok=True)
 
 # Logging setup
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('data/app.log'),
         logging.StreamHandler()
     ]
 )
@@ -630,7 +642,7 @@ def update_profile():
                 # Delete old avatar
                 old_user = db.execute('SELECT avatar FROM users WHERE id = ?', (user_id,)).fetchone()
                 if old_user['avatar']:
-                    old_path = os.path.join('data', old_user['avatar'].lstrip('/'))
+                    old_path = os.path.join(Config.BASE_DIR, old_user['avatar'].lstrip('/'))
                     if os.path.exists(old_path):
                         os.remove(old_path)
                 
@@ -1724,8 +1736,6 @@ def stream():
     response.headers['Access-Control-Allow-Origin'] = '*'
     return response
 
-from queue import Queue, Empty
-
 # ==================== ADMIN ROUTES ====================
 
 @app.route('/api/admin/users', methods=['GET'])
@@ -1854,7 +1864,7 @@ def admin_backup():
         import shutil
         
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_path = f'data/backup_{timestamp}.db'
+        backup_path = f'/tmp/backup_{timestamp}.db'
         
         shutil.copy2(Config.DATABASE, backup_path)
         
@@ -1875,7 +1885,7 @@ def admin_export_db():
     """Export database (admin only)"""
     try:
         return send_from_directory(
-            'data', 
+            '/tmp', 
             'messenger.db',
             as_attachment=True,
             download_name=f'messenger_backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}.db'
